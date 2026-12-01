@@ -8,7 +8,7 @@ import re
 import shlex
 from dataclasses import dataclass
 
-from sqlalchemy import and_, or_, func
+from sqlalchemy import and_, func, or_, select
 
 from app.services.buying_excel import normalize
 
@@ -72,11 +72,27 @@ def _escape(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def buying_filter(terms: CatalogTerms, *columns):
-    """Build SQL bind-param-only filters; never interpolate user SQL."""
-    def matches(token):
-        return or_(*(col.like("%" + _escape(value) + "%", escape="\\")
-                     for col in columns for value in _patterns(token)))
+def _likes(token, column):
+    return or_(*(column.like("%" + _escape(value) + "%", escape="\\") for value in _patterns(token)))
+
+
+def _filters(terms, matches):
     clauses = [matches(term) for term in terms.include]
     clauses.extend(~matches(term) for term in terms.exclude)
     return and_(*clauses) if clauses else None
+
+
+def buying_filter(terms: CatalogTerms, *columns):
+    """Build SQL bind-param-only filters; never interpolate user SQL."""
+    return _filters(terms, lambda token: or_(*(_likes(token, col) for col in columns)))
+
+
+def catalog_name_filter(terms: CatalogTerms, product_name, offer_id, offer_table):
+    # Scan raw offer names independently of the product/supplier joins.
+    alias = offer_table.alias("search_offer")
+
+    def matches(token):
+        matching_offers = select(alias.c.offer_id).where(_likes(token, func.lower(alias.c.name)))
+        return or_(_likes(token, product_name), offer_id.in_(matching_offers))
+
+    return _filters(terms, matches)

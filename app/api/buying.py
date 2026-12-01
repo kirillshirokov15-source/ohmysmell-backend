@@ -10,7 +10,7 @@ from pathlib import PurePath
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
-from sqlalchemy import select, delete, func, case, or_
+from sqlalchemy import and_, case, delete, func, join, or_, select, true
 from starlette.concurrency import run_in_threadpool
 from app.config.settings import settings
 from app.database.session import async_session
@@ -19,7 +19,7 @@ from app.services.buying_passwords import verify_password, username as normalize
 from app.models.supply import Supplier, SupplierOffer, ProductSupply
 from app.services import buying as service
 from app.services.buying_excel import ParserConfig, ColumnPriceListParser, MAX_UPLOAD, normalize
-from app.services.buying_catalog_search import parse_catalog_query, buying_filter
+from app.services.buying_catalog_search import catalog_name_filter, parse_catalog_query
 from app.services.fx import CbrFxProvider, FxError
 from app.schemas.buying import CatalogRead, OffersRead, CartRead, CheckoutPreviewRead, PurchaseRead, PurchaseDetailRead, PurchasesRead, BuyingUserRead, BuyingLoginRead
 
@@ -274,37 +274,63 @@ async def map_product(payload: MappingInput) -> dict:
         return {"product_id": payload.product_id}
 
 
+def catalog_query(terms, sort, offset, limit, supplier_id):
+    price = case((SupplierOffer.currency_code == "RUB", SupplierOffer.purchase_price_minor),
+                 else_=SupplierOffer.purchase_price_minor * SupplierOffer.current_fx_rate_to_rub)
+    active_offer = and_(SupplierOffer.active.is_(True), Supplier.status == "active")
+    if supplier_id is not None:
+        active_offer = and_(active_offer, SupplierOffer.supplier_id == supplier_id)
+    sort_value = {
+        "cheapest": func.min(price),
+        "supplier": func.min(Supplier.name),
+        "newest": func.max(SupplierOffer.valid_at),
+    }[sort]
+    matches = (
+        select(BuyingProduct.product_id, sort_value.label("sort_value"))
+        .join(SupplierOffer, SupplierOffer.product_id == BuyingProduct.product_id)
+        .join(Supplier, Supplier.id == SupplierOffer.supplier_id)
+        .where(active_offer, select(BuyingOffer.offer_id).where(BuyingOffer.offer_id == SupplierOffer.id).exists())
+        .group_by(BuyingProduct.product_id)
+    )
+    name_filter = catalog_name_filter(terms, BuyingProduct.normalized_name, SupplierOffer.id, BuyingOffer.__table__)
+    if name_filter is not None:
+        matches = matches.where(name_filter)
+    matches = matches.cte("catalog_matches")
+    totals = select(func.count().label("total")).select_from(matches).cte("catalog_total")
+
+    def ordered(column):
+        return (column.desc() if sort == "newest" else column.asc()).nullslast()
+
+    page = (select(matches).order_by(ordered(matches.c.sort_value), matches.c.product_id)
+            .offset(offset).limit(limit).cte("catalog_page"))
+    offers = (join(SupplierOffer, BuyingOffer, BuyingOffer.offer_id == SupplierOffer.id)
+              .join(Supplier, Supplier.id == SupplierOffer.supplier_id))
+    result = (totals.outerjoin(page, true())
+              .outerjoin(BuyingProduct, BuyingProduct.product_id == page.c.product_id)
+              .outerjoin(offers, and_(SupplierOffer.product_id == page.c.product_id, active_offer)))
+    return (select(totals.c.total, page.c.product_id, BuyingProduct.name, SupplierOffer, BuyingOffer, Supplier)
+            .select_from(result)
+            .order_by(ordered(page.c.sort_value), page.c.product_id, price.asc().nullslast(), SupplierOffer.id))
+
+
 @router.get("/catalog", response_model=CatalogRead)
 async def catalog(q: str = Query("", max_length=200), sort: Literal["cheapest", "supplier", "newest"] = "cheapest",
                   offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100),
                   supplier_id: int | None = Query(None, gt=0)) -> dict:
+    try:
+        terms = parse_catalog_query(q)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
     async with async_session() as session:
-        # Page canonical identities, then fetch all their offers in one query.
-        try:
-            terms = parse_catalog_query(q)
-        except ValueError as error:
-            raise HTTPException(422, str(error)) from error
-        filters = buying_filter(terms, BuyingProduct.normalized_name,
-                                func.lower(BuyingOffer.name))
-        price = case((SupplierOffer.currency_code == "RUB", SupplierOffer.purchase_price_minor),
-                     else_=SupplierOffer.purchase_price_minor * SupplierOffer.current_fx_rate_to_rub)
-        base = select(BuyingProduct.product_id).join(SupplierOffer, SupplierOffer.product_id == BuyingProduct.product_id).join(BuyingOffer, BuyingOffer.offer_id == SupplierOffer.id).join(Supplier, Supplier.id == SupplierOffer.supplier_id).where(
-            SupplierOffer.active.is_(True), Supplier.status == "active")
-        if filters is not None:
-            base = base.where(filters)
-        if supplier_id is not None:
-            base = base.where(SupplierOffer.supplier_id == supplier_id)
-        base = base.group_by(BuyingProduct.product_id)
-        order = func.min(price).asc().nullslast() if sort == "cheapest" else func.min(Supplier.name) if sort == "supplier" else func.max(SupplierOffer.valid_at).desc().nullslast()
-        total = await session.scalar(select(func.count()).select_from(base.subquery()))
-        ids = list((await session.scalars(base.order_by(order, BuyingProduct.product_id).offset(offset).limit(limit))).all())
-        products = {p.product_id: dict(id=p.product_id, name=p.name, offers=[]) for p in (await session.scalars(select(BuyingProduct).where(BuyingProduct.product_id.in_(ids)))).all()}
-        offers = service.offer_query().where(SupplierOffer.product_id.in_(ids), SupplierOffer.active.is_(True), Supplier.status == "active")
-        if supplier_id is not None:
-            offers = offers.where(SupplierOffer.supplier_id == supplier_id)
-        for o,m,s in (await session.execute(offers.order_by(price.asc().nullslast(), SupplierOffer.id))).all():
-            products[o.product_id]["offers"].append(service.offer_view(o,m,s))
-        return {"products": [products[i] for i in ids], "total": total, "offset": offset, "limit": limit}
+        rows = (await session.execute(catalog_query(terms, sort, offset, limit, supplier_id))).all()
+    products = {}
+    for _, product_id, name, offer, meta, supplier in rows:
+        if product_id is None:
+            continue
+        product = products.setdefault(product_id, dict(id=product_id, name=name, offers=[]))
+        if offer is not None:
+            product["offers"].append(service.offer_view(offer, meta, supplier))
+    return {"products": list(products.values()), "total": rows[0][0], "offset": offset, "limit": limit}
 
 
 @router.get("/products/{product_id}/offers", response_model=OffersRead)
@@ -610,4 +636,3 @@ async def integration_status() -> dict:
             fx = dict(status='cached', rate=str(quote.current_fx_rate_to_rub), updated_at=quote.fx_rate_date, source=quote.fx_source)
         return dict(**gmail, moysklad=dict(status='configured' if os.getenv('MOYSKLAD_TOKEN') else 'not_configured', writes_enabled=False),
                     telegram=dict(status=telegram), fx=fx, supplier_email=dict(status='disabled'))
-
