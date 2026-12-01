@@ -13,6 +13,7 @@ from app.services.buying_excel import normalize
 MAX_BYTES = 8 * 1024 * 1024
 MAX_ROWS = 60_000
 MAX_COLUMNS = 64
+PRICE_CURRENCIES = frozenset({"RUB", "USD", "EUR", "CNY"})
 NAME = re.compile(r"^(наименование|название|номенклатура|описание|товар|name|product|item)(\b|$)")
 SKU = re.compile(r"^(артикул|код товара|sku|item code)(\b|$)")
 PRICE = re.compile(r"^(?:(?:оптовая|закупочная|розничная|отпускная)\s+)?(?:цена|price)(\b|$)|^(?:wholesale|unit) price\b")
@@ -44,6 +45,8 @@ def currencies(text):
         values.add("USD")
     if re.search(r"€|(?<![\w])(?:eur|евро)(?!\w)", text):
         values.add("EUR")
+    if re.search(r"(?<![\w])(?:cny|rmb|юан(?:ь|я|ей)?)(?!\w)|人民币|元", text):
+        values.add("CNY")
     return values
 
 
@@ -59,9 +62,13 @@ def price_minor(value, currency):
     if type(value) not in (str, int, float):
         return None
     raw = safe_text(value)
-    if currencies(raw) - ({currency} if currency else {"RUB", "USD"}):
+    if currencies(raw) - ({currency} if currency else PRICE_CURRENCIES):
         return None
-    raw = re.sub(r"(?i)\s*(?:₽|\$|USD|RUB|руб\.?)\s*", "", raw).replace(" ", "")
+    raw = re.sub(
+        r"(?i)(?:₽|\$|€|USD|RUB|RUR|EUR|CNY|RMB|руб(?:ль|лей|ля)?\.?|"
+        r"долл(?:ар(?:ов|а)?)?\.?|евро|юан(?:ь|я|ей)?|人民币|元)",
+        "", raw,
+    ).replace(" ", "")
     if "," in raw and "." in raw:
         if re.fullmatch(r"\d{1,3}(?:,\d{3})+\.\d{1,2}", raw):
             raw = raw.replace(",", "")
@@ -179,16 +186,20 @@ def find_price_sheet(data, filename, *, subject="", verified_currency=None):
                         value, fmt = row[col]
                         if price_minor(value, None) is not None:
                             inferred |= currencies(fmt) | currencies(safe_text(value))
-                marks = explicit or inferred or declared_currency
-                if len(marks) > 1 or marks - {"RUB", "USD"}:
+                if len(explicit) > 1:
                     continue
-                columns.append((col, next(iter(marks), None), 3 if explicit else 2 if inferred else int(bool(declared_currency))))
+                inferred_currency = inferred if len(inferred) == 1 else set()
+                title_currency = declared_currency if len(declared_currency) == 1 else set()
+                marks = explicit or inferred_currency or title_currency
+                columns.append((col, next(iter(marks), None),
+                                3 if explicit else 2 if inferred_currency else int(bool(title_currency)),
+                                bool(explicit)))
             if not columns:
                 continue
 
             # An unlabeled column beside a labeled RUB column follows the
             # purchase mailbox default (USD). Keep the winning cell's currency.
-            has_declared_rub = any(currency == "RUB" for _, currency, _ in columns)
+            has_declared_rub = any(currency == "RUB" for _, currency, _, _ in columns)
             fallback = "USD" if has_declared_rub and len(columns) > 1 else verified_currency
             records, duplicated, conflicts = {}, 0, set()
             winners = Counter()
@@ -200,12 +211,18 @@ def find_price_sheet(data, filename, *, subject="", verified_currency=None):
                 if not isinstance(raw_name, str) or not name or len(name) > 490:
                     continue
                 prices = []
-                for col, currency, evidence in columns:
-                    if col < len(row):
-                        currency = currency or fallback
-                        value, _ = row[col]
-                        if currency and (amount := price_minor(value, currency)) is not None:
-                            prices.append((amount, evidence, col, currency))
+                for col, column_currency, evidence, explicit in columns:
+                    if col >= len(row):
+                        continue
+                    value, number_format = row[col]
+                    cell_marks = currencies(safe_text(value))
+                    if not explicit and not cell_marks:
+                        cell_marks = currencies(number_format)
+                    if len(cell_marks) > 1 or (explicit and cell_marks - {column_currency}):
+                        continue
+                    currency = next(iter(cell_marks), column_currency or fallback)
+                    if currency and (amount := price_minor(value, currency)) is not None:
+                        prices.append((amount, evidence, col, currency))
                 if not prices:
                     continue
                 amount, evidence, col, currency = max(prices)
@@ -230,10 +247,10 @@ def find_price_sheet(data, filename, *, subject="", verified_currency=None):
                 for record in records.values():
                     winners[(record["price_column"], record["currency_code"])] += 1
                 (main_col, main_currency), _ = winners.most_common(1)[0]
-                strength = max(evidence for _, _, evidence in columns)
+                strength = max(evidence for _, _, evidence, _ in columns)
                 candidates.append(PriceSheet(sheet, header_idx + 2, name_col, main_col, sku_col, main_currency,
                                              list(records.values()), duplicated + len(conflicts), strength,
-                                             tuple(col for col, _, _ in columns)))
+                                             tuple(col for col, _, _, _ in columns)))
     if not candidates:
         return None
     return max(candidates, key=lambda p: (len(p.rows), p.currency_evidence, len(p.price_columns)))
